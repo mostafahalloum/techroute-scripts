@@ -1,0 +1,12 @@
+name = "techroute-scripts"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "dist"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "techroute-scripts"
+database_id = "3127a29f-3d92-47e3-9629-c36c48db6e52"
+
+[[kv_namespaces]]
+binding = "FILES"
+id = "56d6104428894aa4b96224197a2a0884"
