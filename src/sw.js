@@ -1,35 +1,88 @@
 // Filled in by precache.mjs: every built file, and a name that changes with them.
-const SHELL = '__NAME__', FILES = __FILES__, PAGES = ['/', '/script', '/shoot', '/team'];
-addEventListener('install', e => e.waitUntil(caches.open(SHELL).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => skipWaiting())));
-addEventListener('activate', e => e.waitUntil((async () => {
-  for (const k of await caches.keys()) if (k !== SHELL) await caches.delete(k);
-  await clients.claim();
-})()));
+const CACHE_NAME = '__NAME__';
+const FILES = __FILES__;
+const PAGES = ['/', '/script', '/shoot', '/team'];
+addEventListener('install', (event) =>
+  event.waitUntil(
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(FILES.map((file) => new Request(file, { cache: 'reload' }))))
+      .then(() => skipWaiting()),
+  ),
+);
+addEventListener('activate', (event) =>
+  event.waitUntil(
+    (async () => {
+      for (const cacheName of await caches.keys())
+        if (cacheName !== CACHE_NAME) await caches.delete(cacheName);
+      await clients.claim();
+    })(),
+  ),
+);
+
 // /t/<token>/script shows the same page as /script; only the manifest link differs.
-const page = p => { const t = /^\/t\/[a-z0-9]+\/?(.*)$/.exec(p); const q = t ? '/' + t[1] : p; return PAGES.includes(q) ? q : '/'; };
-addEventListener('fetch', e => {
-  const r = e.request, u = new URL(r.url);
-  if (r.method !== 'GET' || u.origin !== location.origin || u.pathname.startsWith('/api/')) return;
-  const html = r.mode === 'navigate' || r.headers.get('x-barba');
-  e.respondWith((async () => {
-    const c = await caches.open(SHELL), saved = await c.match(html ? page(u.pathname) : u.pathname);
-    // A copy without the stored address, or Barba would take /script for the page's URL and lose ?id=.
-    const hit = saved && (html ? new Response(saved.body, { headers: saved.headers }) : saved);
-    // Moving between pages is instant and works offline; a full load asks the network first.
-    if (hit && r.mode !== 'navigate') return hit;
-    try { return await fetch(r, r.mode === 'navigate' ? {} : undefined); } catch (err) { if (hit) return hit; throw err; }
-  })());
+const pageFor = (path) => {
+  const teamPath = /^\/t\/[a-z0-9]+\/?(.*)$/.exec(path);
+  const plainPath = teamPath ? '/' + teamPath[1] : path;
+  return PAGES.includes(plainPath) ? plainPath : '/';
+};
+addEventListener('fetch', (event) => {
+  const request = event.request;
+  const url = new URL(request.url);
+  if (request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/')) return;
+  const isPage = request.mode === 'navigate' || request.headers.get('x-barba');
+  event.respondWith(
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      const savedFile = await cache.match(isPage ? pageFor(url.pathname) : url.pathname);
+      // A copy without the stored address, or Barba would take /script for the page's URL and lose ?id=.
+      const cachedResponse =
+        savedFile && (isPage ? new Response(savedFile.body, { headers: savedFile.headers }) : savedFile);
+      // Moving between pages is instant and works offline; a full load asks the network first.
+      if (cachedResponse && request.mode !== 'navigate') return cachedResponse;
+      try {
+        return await fetch(request, request.mode === 'navigate' ? {} : undefined);
+      } catch (error) {
+        if (cachedResponse) return cachedResponse;
+        throw error;
+      }
+    })(),
+  );
 });
-addEventListener('push', e => {
-  let n = {}; try { n = e.data.json(); } catch {}
-  e.waitUntil(registration.showNotification(n.title || 'TechRoute', { body: n.body || '', tag: n.tag, icon: '/icon-192.png', lang: 'ar', dir: 'rtl', data: { url: n.url || '/' } }));
+addEventListener('push', (event) => {
+  let notification = {};
+  try {
+    notification = event.data.json();
+  } catch {}
+  event.waitUntil(
+    registration.showNotification(notification.title || 'TechRoute', {
+      body: notification.body || '',
+      tag: notification.tag,
+      icon: '/icon-192.png',
+      lang: 'ar',
+      dir: 'rtl',
+      data: { url: notification.url || '/' },
+    }),
+  );
 });
-addEventListener('notificationclick', e => {
-  e.notification.close(); const to = new URL(e.notification.data?.url || '/', location.origin); if (to.origin !== location.origin) return;
-  e.waitUntil((async () => {
-    const side = p => /^\/t\/[a-z0-9]+/.exec(p)?.[0] || '';
-    const open = (await clients.matchAll({ type: 'window' })).find(c => side(new URL(c.url).pathname) === side(to.pathname));
-    if (open) { try { await open.focus(); await open.navigate(to.href); return; } catch {} }
-    await clients.openWindow(to.href);
-  })());
+addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const target = new URL(event.notification.data?.url || '/', location.origin);
+  if (target.origin !== location.origin) return;
+  event.waitUntil(
+    (async () => {
+      const teamPrefix = (path) => /^\/t\/[a-z0-9]+/.exec(path)?.[0] || '';
+      const openWindow = (await clients.matchAll({ type: 'window' })).find(
+        (client) => teamPrefix(new URL(client.url).pathname) === teamPrefix(target.pathname),
+      );
+      if (openWindow) {
+        try {
+          await openWindow.focus();
+          await openWindow.navigate(target.href);
+          return;
+        } catch {}
+      }
+      await clients.openWindow(target.href);
+    })(),
+  );
 });

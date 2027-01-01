@@ -1,22 +1,61 @@
 // Attachments: small files in KV, listed in D1. Links and files hang on a script as `att`.
-export const MAX = 25 * 1024 * 1024, ROOM = 950 * 1024 * 1024;   // KV's limit for one value, and just under its free gigabyte
+export const MAX_FILE_SIZE = 25 * 1024 * 1024;
+export const TOTAL_FILE_SPACE = 950 * 1024 * 1024; // KV's limit for one value, and just under its free gigabyte
+
 // Shown in the browser; everything else (web pages above all) only downloads, so a file can never act as the app.
-const SHOW = /^(image\/(png|jpeg|webp|gif|avif)|application\/pdf|(video|audio)\/[a-z0-9.+-]+|text\/plain)$/;
-export const fileId = /^[0-9a-f]{32}$/;
-export function cleanAtt(list) {
+const VIEWABLE_TYPES =
+  /^(image\/(png|jpeg|webp|gif|avif)|application\/pdf|(video|audio)\/[a-z0-9.+-]+|text\/plain)$/;
+export const FILE_ID = /^[0-9a-f]{32}$/;
+
+// Keeps only valid links and files from what a device sent.
+export function cleanAttachments(list) {
   if (!Array.isArray(list)) return [];
-  return list.slice(0, 30).flatMap(a => {
-    if (a && typeof a.u === 'string') { try { const u = new URL(a.u); return /^https?:$/.test(u.protocol) && u.href.length < 2000 ? [{ u: u.href }] : []; } catch { return []; } }
-    return a && fileId.test(a.id) ? [{ id: a.id, name: String(a.name || '').slice(0, 150), type: String(a.type || '').slice(0, 100), size: Number(a.size) || 0 }] : [];
+  return list.slice(0, 30).flatMap((item) => {
+    if (item && typeof item.u === 'string') {
+      try {
+        const url = new URL(item.u);
+        return /^https?:$/.test(url.protocol) && url.href.length < 2000 ? [{ u: url.href }] : [];
+      } catch {
+        return [];
+      }
+    }
+    return item && FILE_ID.test(item.id)
+      ? [
+          {
+            id: item.id,
+            name: String(item.name || '').slice(0, 150),
+            type: String(item.type || '').slice(0, 100),
+            size: Number(item.size) || 0,
+          },
+        ]
+      : [];
   });
 }
-export function headers(f) {
-  const show = SHOW.test(f.type);
-  return { 'content-type': show ? f.type + (f.type === 'text/plain' ? '; charset=utf-8' : '') : 'application/octet-stream', 'content-disposition': `${show ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(f.name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16))}`,
-    'x-content-type-options': 'nosniff', 'content-length': String(f.size), 'cache-control': 'private, no-store', 'referrer-policy': 'no-referrer' };
+
+export function headers(file) {
+  const canShow = VIEWABLE_TYPES.test(file.type);
+  return {
+    'content-type': canShow
+      ? file.type + (file.type === 'text/plain' ? '; charset=utf-8' : '')
+      : 'application/octet-stream',
+    'content-disposition': `${canShow ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(file.name).replace(/['()*]/g, (character) => '%' + character.charCodeAt(0).toString(16))}`,
+    'x-content-type-options': 'nosniff',
+    'content-length': String(file.size),
+    'cache-control': 'private, no-store',
+    'referrer-policy': 'no-referrer',
+  };
 }
+
 // A file no script and no log entry mentions is dropped a week after it came in.
-export async function sweepFiles(db, kv, now) {
-  const { results } = await db.prepare(`SELECT id FROM files f WHERE at < ? AND NOT EXISTS (SELECT 1 FROM docs WHERE deleted = 0 AND instr(data, f.id) > 0) AND NOT EXISTS (SELECT 1 FROM versions WHERE instr(data, f.id) > 0) LIMIT 10`).bind(now - 7 * 864e5).all();
-  for (const { id } of results) { await kv.delete(id); await db.prepare('DELETE FROM files WHERE id = ?').bind(id).run(); }
+export async function deleteUnusedFiles(db, filesStore, now) {
+  const { results } = await db
+    .prepare(
+      `SELECT id FROM files f WHERE at < ? AND NOT EXISTS (SELECT 1 FROM docs WHERE deleted = 0 AND instr(data, f.id) > 0) AND NOT EXISTS (SELECT 1 FROM versions WHERE instr(data, f.id) > 0) LIMIT 10`,
+    )
+    .bind(now - 7 * 864e5)
+    .all();
+  for (const { id } of results) {
+    await filesStore.delete(id);
+    await db.prepare('DELETE FROM files WHERE id = ?').bind(id).run();
+  }
 }

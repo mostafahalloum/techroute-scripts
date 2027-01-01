@@ -1,52 +1,159 @@
 // Which reminders are due right now. Times are wall-clock ("YYYY-MM-DDTHH:MM") in each device's own zone.
-import { keys, send } from './push.js';
-const MIN = 6e4, DAY = 864e5, LATE = 60 * MIN;   // a run that comes late still delivers, for an hour
-const KIND = { shoot: { stop: ['shot', 'live'], a: 'التصوير', now: 'صار وقت التصوير' }, due: { stop: ['live'], a: 'نزول الريل', now: 'صار وقت نزول الريل' } };
-export const wall = (now, tz) => Date.parse(new Date(now).toLocaleString('sv-SE', { timeZone: tz }).replace(' ', 'T') + 'Z');
-const hour = t => { const d = new Date(t), h = d.getUTCHours(); return `${h % 12 || 12}:${String(d.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'ص' : 'م'}`; };
-export function slots(at) {
-  const day = at - at % DAY, o = [['eve', day - 6 * 60 * MIN], ['now', at]];       // 6 pm the day before, and on time
-  if (at >= day + 10 * 60 * MIN) o.push(['day', day + 9 * 60 * MIN]);               // 9 am, unless it starts by then
-  return o;
+import { getVapidKeys, sendPush } from './push.js';
+const MINUTE = 6e4;
+const DAY = 864e5;
+const LATE_WINDOW = 60 * MINUTE; // a run that comes late still delivers, for an hour
+const REMINDER_KINDS = {
+  shoot: { stop: ['shot', 'live'], name: 'التصوير', now: 'صار وقت التصوير' },
+  due: { stop: ['live'], name: 'نزول الريل', now: 'صار وقت نزول الريل' },
+};
+export const toLocalTime = (now, timeZone) =>
+  Date.parse(new Date(now).toLocaleString('sv-SE', { timeZone }).replace(' ', 'T') + 'Z');
+const formatHour = (time) => {
+  const date = new Date(time);
+  const hours = date.getUTCHours();
+  return `${hours % 12 || 12}:${String(date.getUTCMinutes()).padStart(2, '0')} ${hours < 12 ? 'ص' : 'م'}`;
+};
+
+// When to remind about one time.
+export function reminderSlots(eventTime) {
+  const dayStart = eventTime - (eventTime % DAY);
+  const result = [
+    ['eve', dayStart - 6 * 60 * MINUTE],
+    ['now', eventTime],
+  ]; // 6 pm the day before, and on time
+  if (eventTime >= dayStart + 10 * 60 * MINUTE) result.push(['day', dayStart + 9 * 60 * MINUTE]); // 9 am, unless it starts by then
+  return result;
 }
-export function plan(now, subs, docs) {
-  const out = [];
-  for (const s of subs) {
-    let t; try { t = wall(now, s.tz); } catch { continue; }
-    const groups = {};
-    for (const d of docs) for (const [k, K] of Object.entries(KIND)) {
-      const at = Date.parse((d.data[k] || '') + 'Z'); if (isNaN(at) || K.stop.includes(d.data.status)) continue;
-      for (const [slot, from] of slots(at)) if (t >= from && t < from + LATE) (groups[slot] ||= []).push({ id: d.id, k, at, title: d.data.title || 'بدون عنوان', key: [s.endpoint, d.id, k, slot, d.data[k]].join('|') });
+
+// Groups what is due now, per device and slot.
+export function planReminders(now, subscriptions, scripts) {
+  const reminders = [];
+  for (const subscription of subscriptions) {
+    let localNow;
+    try {
+      localNow = toLocalTime(now, subscription.tz);
+    } catch {
+      continue;
     }
-    for (const [slot, items] of Object.entries(groups)) out.push({ sub: s, slot, items: items.sort((a, b) => a.at - b.at) });
+    const groups = {};
+    for (const script of scripts)
+      for (const [field, settings] of Object.entries(REMINDER_KINDS)) {
+        const eventTime = Date.parse((script.data[field] || '') + 'Z');
+        if (isNaN(eventTime) || settings.stop.includes(script.data.status)) continue;
+        for (const [slot, from] of reminderSlots(eventTime))
+          if (localNow >= from && localNow < from + LATE_WINDOW)
+            (groups[slot] ||= []).push({
+              id: script.id,
+              field,
+              at: eventTime,
+              title: script.data.title || 'بدون عنوان',
+              key: [subscription.endpoint, script.id, field, slot, script.data[field]].join('|'),
+            });
+      }
+    for (const [slot, items] of Object.entries(groups))
+      reminders.push({ sub: subscription, slot, items: items.sort((first, second) => first.at - second.at) });
   }
-  return out;
+  return reminders;
 }
-export function note({ sub, slot, items }) {
-  const day = slot === 'eve' ? 'بكرا' : 'اليوم', one = items.length === 1 && items[0], base = sub.base || '';
-  const line = i => `${i.k === 'shoot' ? 'تصوير' : 'نزول'} «${i.title}» ${hour(i.at)}`;
+
+// The words the person sees.
+export function buildNotification({ sub: subscription, slot, items }) {
+  const dayName = slot === 'eve' ? 'بكرا' : 'اليوم';
+  const single = items.length === 1 && items[0];
+  const baseUrl = subscription.base || '';
+  const describeItem = (item) =>
+    `${item.field === 'shoot' ? 'تصوير' : 'نزول'} «${item.title}» ${formatHour(item.at)}`;
   return {
-    title: one ? (slot === 'now' ? KIND[one.k].now : `${day} موعد ${KIND[one.k].a}`) : slot === 'now' ? 'صار وقت مواعيدك' : `مواعيدك ${day}`,
-    body: one ? (slot === 'now' ? one.title : `«${one.title}» الساعة ${hour(one.at)}`) : items.slice(0, 5).map(line).join('\n') + (items.length > 5 ? `\nو${items.length - 5} غيرهم` : ''),
-    url: one ? `${base}/script?id=${one.id}` : base || '/', tag: slot + ':' + items.map(i => i.k + i.id).join(',').slice(0, 200),
+    title: single
+      ? slot === 'now'
+        ? REMINDER_KINDS[single.field].now
+        : `${dayName} موعد ${REMINDER_KINDS[single.field].name}`
+      : slot === 'now'
+        ? 'صار وقت مواعيدك'
+        : `مواعيدك ${dayName}`,
+    body: single
+      ? slot === 'now'
+        ? single.title
+        : `«${single.title}» الساعة ${formatHour(single.at)}`
+      : items.slice(0, 5).map(describeItem).join('\n') +
+        (items.length > 5 ? `\nو${items.length - 5} غيرهم` : ''),
+    url: single ? `${baseUrl}/script?id=${single.id}` : baseUrl || '/',
+    tag:
+      slot +
+      ':' +
+      items
+        .map((item) => item.field + item.id)
+        .join(',')
+        .slice(0, 200),
   };
 }
-export async function run(db, now) {
+
+// One run: find, mark, send, and tidy up.
+export async function sendDueReminders(db, now) {
   // A signed-out session or a removed member link gets nothing.
-  const subs = (await db.prepare(`SELECT p.endpoint, p.p256dh, p.auth, p.tz, CASE WHEN h.id IS NULL THEN '' ELSE '/t/' || h.token END AS base FROM push_subs p
-    LEFT JOIN sessions s ON p.owner = 'a:' || s.hash AND s.expires > ? LEFT JOIN shares h ON p.owner = 's:' || h.id WHERE s.hash IS NOT NULL OR h.id IS NOT NULL`).bind(now).all()).results;
-  if (!subs.length) return 0;
-  const docs = (await db.prepare(`SELECT id, json_object('title', json_extract(data, '$.title'), 'status', json_extract(data, '$.status'), 'shoot', json_extract(data, '$.shoot'), 'due', json_extract(data, '$.due')) AS data
-    FROM docs WHERE kind = 'scripts' AND deleted = 0 AND (json_extract(data, '$.shoot') > '' OR json_extract(data, '$.due') > '')`).all()).results.map(d => ({ id: d.id, data: JSON.parse(d.data) }));
-  const all = plan(now, subs, docs); if (!all.length) return 0;
-  const had = new Set((await db.prepare('SELECT k FROM push_sent WHERE k IN (SELECT value FROM json_each(?))').bind(JSON.stringify(all.flatMap(g => g.items.map(i => i.key)))).all()).results.map(r => r.k));
-  const go = all.map(g => ({ ...g, items: g.items.filter(i => !had.has(i.key)) })).filter(g => g.items.length).slice(0, 30); if (!go.length) return 0;
-  const k = await keys(db), list = g => JSON.stringify(g.flatMap(x => x.items.map(i => i.key)));
+  const subscriptions = (
+    await db
+      .prepare(
+        `SELECT p.endpoint, p.p256dh, p.auth, p.tz, CASE WHEN h.id IS NULL THEN '' ELSE '/t/' || h.token END AS base FROM push_subs p
+    LEFT JOIN sessions s ON p.owner = 'a:' || s.hash AND s.expires > ? LEFT JOIN shares h ON p.owner = 's:' || h.id WHERE s.hash IS NOT NULL OR h.id IS NOT NULL`,
+      )
+      .bind(now)
+      .all()
+  ).results;
+  if (!subscriptions.length) return 0;
+  const scripts = (
+    await db
+      .prepare(
+        `SELECT id, json_object('title', json_extract(data, '$.title'), 'status', json_extract(data, '$.status'), 'shoot', json_extract(data, '$.shoot'), 'due', json_extract(data, '$.due')) AS data
+    FROM docs WHERE kind = 'scripts' AND deleted = 0 AND (json_extract(data, '$.shoot') > '' OR json_extract(data, '$.due') > '')`,
+      )
+      .all()
+  ).results.map((row) => ({ id: row.id, data: JSON.parse(row.data) }));
+  const planned = planReminders(now, subscriptions, scripts);
+  if (!planned.length) return 0;
+  const alreadySent = new Set(
+    (
+      await db
+        .prepare('SELECT k FROM push_sent WHERE k IN (SELECT value FROM json_each(?))')
+        .bind(JSON.stringify(planned.flatMap((group) => group.items.map((item) => item.key))))
+        .all()
+    ).results.map((row) => row.k),
+  );
+  const toSend = planned
+    .map((group) => ({ ...group, items: group.items.filter((item) => !alreadySent.has(item.key)) }))
+    .filter((group) => group.items.length)
+    .slice(0, 30);
+  if (!toSend.length) return 0;
+  const vapidKeys = await getVapidKeys(db);
+  const reminderKeys = (groups) =>
+    JSON.stringify(groups.flatMap((group) => group.items.map((item) => item.key)));
   // Marked first, so a crash can lose a reminder but never repeats one.
-  await db.batch([db.prepare('INSERT OR IGNORE INTO push_sent SELECT value, ? FROM json_each(?)').bind(now, list(go)), db.prepare('DELETE FROM push_sent WHERE at < ?').bind(now - 7 * DAY)]);
-  const res = await Promise.all(go.map(g => send(k, g.sub, note(g)))), gone = [], again = [];
-  res.forEach((s, i) => { if (s === 404 || s === 410) gone.push(go[i].sub.endpoint); else if (!s || s === 429 || s >= 500) again.push(go[i]); else if (s >= 300) console.log('push refused', s); });
-  if (gone.length) await db.prepare('DELETE FROM push_subs WHERE endpoint IN (SELECT value FROM json_each(?))').bind(JSON.stringify(gone)).run();
-  if (again.length) await db.prepare('DELETE FROM push_sent WHERE k IN (SELECT value FROM json_each(?))').bind(list(again)).run();
-  return res.filter(s => s >= 200 && s < 300).length;
+  await db.batch([
+    db
+      .prepare('INSERT OR IGNORE INTO push_sent SELECT value, ? FROM json_each(?)')
+      .bind(now, reminderKeys(toSend)),
+    db.prepare('DELETE FROM push_sent WHERE at < ?').bind(now - 7 * DAY),
+  ]);
+  const statuses = await Promise.all(
+    toSend.map((group) => sendPush(vapidKeys, group.sub, buildNotification(group))),
+  );
+  const expired = [];
+  const toRetry = [];
+  statuses.forEach((status, index) => {
+    if (status === 404 || status === 410) expired.push(toSend[index].sub.endpoint);
+    else if (!status || status === 429 || status >= 500) toRetry.push(toSend[index]);
+    else if (status >= 300) console.log('push refused', status);
+  });
+  if (expired.length)
+    await db
+      .prepare('DELETE FROM push_subs WHERE endpoint IN (SELECT value FROM json_each(?))')
+      .bind(JSON.stringify(expired))
+      .run();
+  if (toRetry.length)
+    await db
+      .prepare('DELETE FROM push_sent WHERE k IN (SELECT value FROM json_each(?))')
+      .bind(reminderKeys(toRetry))
+      .run();
+  return statuses.filter((status) => status >= 200 && status < 300).length;
 }

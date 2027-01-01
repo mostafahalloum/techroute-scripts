@@ -1,115 +1,293 @@
 // Local-first storage: every change lands in this device's IndexedDB at once and waits in an
 // outbox (one entry per document) until the server has it. Views = server copy + outbox.
-export const TEAM = /^\/t\/([a-z0-9]{20,40})(?:\/|$)/.exec(location.pathname)?.[1] || '';
-export const DRAFT = TEAM ? 'draft-' + TEAM.slice(0, 10) + ':' : 'draft:';
+export const TEAM_TOKEN = /^\/t\/([a-z0-9]{20,40})(?:\/|$)/.exec(location.pathname)?.[1] || '';
+export const DRAFT_PREFIX = TEAM_TOKEN ? 'draft-' + TEAM_TOKEN.slice(0, 10) + ':' : 'draft:';
 export const store = (() => {
-  const NAME = TEAM ? 'techroute-' + TEAM.slice(0, 10) : 'techroute';
+  const DATABASE_NAME = TEAM_TOKEN ? 'techroute-' + TEAM_TOKEN.slice(0, 10) : 'techroute';
   const KINDS = ['scripts'];
-  const srv = { scripts: new Map() }, out = new Map(), subs = { scripts: [] };
-  let idb = null, seq = 0, dev = '', known = false, running = false, again = false, epoch = 0;
-  const st = { online: true, signed: false, onchange() {}, onsignin() {} };
+  const serverCopy = { scripts: new Map() };
+  const outbox = new Map();
+  const subscribers = { scripts: [] };
+  let database = null;
+  let lastSeq = 0;
+  let deviceId = '';
+  let hasServerCopy = false;
+  let currentSync = false;
+  let runAgain = false;
+  let sessionNumber = 0;
+  const state = { online: true, signed: false, onchange() {}, onsignin() {} };
 
-  const share = TEAM ? { 'x-share': TEAM } : {};
-  const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
-  const save = puts => !idb ? Promise.reject(Error('no idb')) : new Promise((ok, no) => {
-    const t = idb.transaction('kv', 'readwrite'), s = t.objectStore('kv');
-    for (const [k, v] of puts) v === undefined ? s.delete(k) : s.put(v, k);
-    t.oncomplete = ok; t.onerror = t.onabort = () => no(t.error);
-  });
+  const shareHeader = TEAM_TOKEN ? { 'x-share': TEAM_TOKEN } : {};
+  // IndexedDB's old-style requests as promises.
+  const requestDone = (request) =>
+    new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  // Writes a list of [key, value]; undefined deletes the key.
+  const saveEntries = (entries) =>
+    !database
+      ? Promise.reject(Error('no idb'))
+      : new Promise((resolve, reject) => {
+          const transaction = database.transaction('kv', 'readwrite');
+          const objectStore = transaction.objectStore('kv');
+          for (const [key, value] of entries)
+            if (value === undefined) {
+              objectStore.delete(key);
+            } else {
+              objectStore.put(value, key);
+            }
+          transaction.oncomplete = resolve;
+          transaction.onerror = transaction.onabort = () => reject(transaction.error);
+        });
+  // Reads what this device already has.
   async function load() {
     try {
-      const o = indexedDB.open(NAME, 1); o.onupgradeneeded = () => o.result.createObjectStore('kv');
+      const openRequest = indexedDB.open(DATABASE_NAME, 1);
+      openRequest.onupgradeneeded = () => openRequest.result.createObjectStore('kv');
       // Another open copy of the app can hold the database; the network still works without it.
-      idb = await Promise.race([req(o), new Promise((_, no) => setTimeout(() => { o.addEventListener('success', () => o.result.close()); no(Error('busy')); }, 3000))]);
-      idb.onversionchange = idb.onclose = () => { idb?.close(); idb = null; };
-      const s = idb.transaction('kv').objectStore('kv'), [ks, vs] = await Promise.all([req(s.getAllKeys()), req(s.getAll())]);
-      ks.forEach((k, i) => {
-        const v = vs[i];
-        if (k === 'seq') seq = v; else if (k === 'dev') dev = v; else if (k === 'signed') st.signed = v;
-        else if (k.startsWith('d:')) { const [, kind, id] = k.split(':'); srv[kind].set(id, v); }
-        else if (k.startsWith('o:')) out.set(k.slice(2), v);
+      database = await Promise.race([
+        requestDone(openRequest),
+        new Promise((_, reject) =>
+          setTimeout(() => {
+            openRequest.addEventListener('success', () => openRequest.result.close());
+            reject(Error('busy'));
+          }, 3000),
+        ),
+      ]);
+      database.onversionchange = database.onclose = () => {
+        database?.close();
+        database = null;
+      };
+      const objectStore = database.transaction('kv').objectStore('kv');
+      const [keys, values] = await Promise.all([
+        requestDone(objectStore.getAllKeys()),
+        requestDone(objectStore.getAll()),
+      ]);
+      keys.forEach((key, index) => {
+        const value = values[index];
+        if (key === 'seq') lastSeq = value;
+        else if (key === 'dev') deviceId = value;
+        else if (key === 'signed') state.signed = value;
+        else if (key.startsWith('d:')) {
+          const [, kind, id] = key.split(':');
+          serverCopy[kind].set(id, value);
+        } else if (key.startsWith('o:')) outbox.set(key.slice(2), value);
       });
-    } catch { idb = null; }
-    if (!dev) { dev = [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, '0')).join(''); save([['dev', dev]]).catch(() => {}); }
-    known = seq > 0; if (TEAM) st.signed = true;
+    } catch {
+      database = null;
+    }
+    if (!deviceId) {
+      deviceId = [...crypto.getRandomValues(new Uint8Array(8))]
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join('');
+      saveEntries([['dev', deviceId]]).catch(() => {});
+    }
+    hasServerCopy = lastSeq > 0;
+    if (TEAM_TOKEN) state.signed = true;
     navigator.storage?.persist?.().catch(() => {});
   }
-  const view = kind => {
-    const m = new Map([...srv[kind]].map(([id, d]) => [id, d.data]));
-    for (const o of out.values()) if (o.kind === kind) {
-      if (o.op === 'delete') m.delete(o.id); else if (o.op === 'set') m.set(o.id, o.data); else if (m.has(o.id)) m.set(o.id, { ...m.get(o.id), ...o.data });
-    }
-    return m;
+  // The server copy with the changes still waiting on top.
+  const mergedView = (kind) => {
+    const merged = new Map([...serverCopy[kind]].map(([id, doc]) => [id, doc.data]));
+    for (const change of outbox.values())
+      if (change.kind === kind) {
+        if (change.op === 'delete') merged.delete(change.id);
+        else if (change.op === 'set') merged.set(change.id, change.data);
+        else if (merged.has(change.id)) merged.set(change.id, { ...merged.get(change.id), ...change.data });
+      }
+    return merged;
   };
-  const emit = kind => { const docs = [...view(kind)].map(([id, d]) => ({ id, data: () => d })); for (const f of subs[kind]) f({ docs, metadata: { fromCache: !known } }); };
+  const notifySubscribers = (kind) => {
+    const docs = [...mergedView(kind)].map(([id, docData]) => ({ id, data: () => docData }));
+    for (const subscriber of subscribers[kind]) subscriber({ docs, metadata: { fromCache: !hasServerCopy } });
+  };
 
-  async function change(kind, id, op, data, restore) {
-    const key = kind + ':' + id, had = out.get(key);
-    if (op === 'update' && !view(kind).has(id)) throw Error('missing');
-    const base = had?.base ?? srv[kind].get(id)?.seq ?? 0;
-    const next = op === 'update' && had && had.op !== 'delete' ? { ...had, data: { ...had.data, ...data } } : { kind, id, op, data, base, restore };
-    out.set(key, next); emit(kind); st.onchange();
-    if (idb) { await save([['o:' + key, next]]); sync(); }
-    else { await sync(); if (out.get(key) === next) throw Error('offline'); }
+  // Records one change here first, then sends it.
+  async function change(kind, id, operation, data, restore) {
+    const outboxKey = kind + ':' + id;
+    const pending = outbox.get(outboxKey);
+    if (operation === 'update' && !mergedView(kind).has(id)) throw Error('missing');
+    const baseSeq = pending?.base ?? serverCopy[kind].get(id)?.seq ?? 0;
+    const nextChange =
+      operation === 'update' && pending && pending.op !== 'delete'
+        ? { ...pending, data: { ...pending.data, ...data } }
+        : { kind, id, op: operation, data, base: baseSeq, restore };
+    outbox.set(outboxKey, nextChange);
+    notifySubscribers(kind);
+    state.onchange();
+    if (database) {
+      await saveEntries([['o:' + outboxKey, nextChange]]);
+      sync();
+    } else {
+      await sync();
+      if (outbox.get(outboxKey) === nextChange) throw Error('offline');
+    }
   }
-  async function api(path, body, raw) {
-    const r = await fetch('/api/' + path, { method: body === undefined ? 'GET' : 'POST', body: raw ? body : body && JSON.stringify(body), headers: { ...share, ...(raw || body === undefined ? {} : { 'content-type': 'application/json' }) }, signal: AbortSignal.timeout(20000) });
-    const j = await r.json().catch(() => ({}));
-    if (r.ok) return j;
-    if (r.status === 401) { st.signed = false; save([['signed', false]]).catch(() => {}); st.onsignin(j.error); }
-    throw Object.assign(Error(j.error || 'http'), { code: j.error || 'http' });
+  // One call to the server.
+  async function api(path, body, isRaw) {
+    const response = await fetch('/api/' + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      body: isRaw ? body : body && JSON.stringify(body),
+      headers: {
+        ...shareHeader,
+        ...(isRaw || body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      signal: AbortSignal.timeout(20000),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (response.ok) return result;
+    if (response.status === 401) {
+      state.signed = false;
+      saveEntries([['signed', false]]).catch(() => {});
+      state.onsignin(result.error);
+    }
+    throw Object.assign(Error(result.error || 'http'), { code: result.error || 'http' });
   }
+  // Sends waiting changes and brings new ones, until nothing is left.
   async function sync() {
-    if (!st.signed) return; const mine = epoch;
-    if (running) { again = true; return running; }
-    return running = (async () => {
+    if (!state.signed) return;
+    const startedIn = sessionNumber;
+    if (currentSync) {
+      runAgain = true;
+      return currentSync;
+    }
+    return (currentSync = (async () => {
       try {
-        for (let more = true; more;) {
-          again = false;
-          const sent = [...out].slice(0, 20);
-          const r = await api('sync', { dev, since: seq, ops: sent.map(([, o]) => o) });
-          if (mine !== epoch) break; // signed out meanwhile
-          const puts = [], touched = new Set();
-          for (const d of r.docs) if (srv[d.kind]) {
-            const k = 'd:' + d.kind + ':' + d.id, v = d.data ? { data: d.data, seq: d.seq } : undefined;
-            v ? srv[d.kind].set(d.id, v) : srv[d.kind].delete(d.id); puts.push([k, v]); touched.add(d.kind);
-          }
-          for (const [k, o] of sent) if (out.get(k) === o) { out.delete(k); puts.push(['o:' + k, undefined]); touched.add(o.kind); }
-          const first = !known && !r.more; seq = r.seq; puts.push(['seq', seq]);
-          if (first) known = true;
-          await save(puts).catch(() => {});
-          st.online = true; if (r.team) st.team = r.team;
-          for (const k of first ? KINDS : touched) emit(k);
-          st.onchange();
-          more = r.more || out.size > 0 || again;
+        for (let hasMore = true; hasMore;) {
+          runAgain = false;
+          const sentChanges = [...outbox].slice(0, 20);
+          const response = await api('sync', {
+            dev: deviceId,
+            since: lastSeq,
+            ops: sentChanges.map(([, change]) => change),
+          });
+          if (startedIn !== sessionNumber) break; // signed out meanwhile
+          const updates = [];
+          const changedKinds = new Set();
+          for (const doc of response.docs)
+            if (serverCopy[doc.kind]) {
+              const key = 'd:' + doc.kind + ':' + doc.id;
+              const value = doc.data ? { data: doc.data, seq: doc.seq } : undefined;
+              if (value) {
+                serverCopy[doc.kind].set(doc.id, value);
+              } else {
+                serverCopy[doc.kind].delete(doc.id);
+              }
+              updates.push([key, value]);
+              changedKinds.add(doc.kind);
+            }
+          for (const [key, change] of sentChanges)
+            if (outbox.get(key) === change) {
+              outbox.delete(key);
+              updates.push(['o:' + key, undefined]);
+              changedKinds.add(change.kind);
+            }
+          const isFirstSync = !hasServerCopy && !response.more;
+          lastSeq = response.seq;
+          updates.push(['seq', lastSeq]);
+          if (isFirstSync) hasServerCopy = true;
+          await saveEntries(updates).catch(() => {});
+          state.online = true;
+          if (response.team) state.team = response.team;
+          for (const kind of isFirstSync ? KINDS : changedKinds) notifySubscribers(kind);
+          state.onchange();
+          hasMore = response.more || outbox.size > 0 || runAgain;
         }
-      } catch (e) { if (st.online && st.signed) { st.online = false; } st.onchange(); }
-      running = false; st.onchange();
-    })();
+      } catch (error) {
+        if (state.online && state.signed) {
+          state.online = false;
+        }
+        state.onchange();
+      }
+      currentSync = false;
+      state.onchange();
+    })());
   }
-  const signIn = async () => { st.signed = true; await save([['signed', true]]).catch(() => {}); return sync(); };
+  const signIn = async () => {
+    state.signed = true;
+    await saveEntries([['signed', true]]).catch(() => {});
+    return sync();
+  };
   // Emptied, not deleted: deleting waits for every other open copy of the app to close, maybe forever.
-  function forget() { epoch++; st.signed = false; known = false; seq = 0; out.clear(); for (const k of KINDS) srv[k].clear(); }
-  const others = 'BroadcastChannel' in globalThis ? new BroadcastChannel(NAME) : null;
-  if (others) others.onmessage = e => { if (e.data === 'out') { forget(); st.onsignin('signin'); } };
+  function clearMemory() {
+    sessionNumber++;
+    state.signed = false;
+    hasServerCopy = false;
+    lastSeq = 0;
+    outbox.clear();
+    for (const kind of KINDS) serverCopy[kind].clear();
+  }
+  const otherTabs = 'BroadcastChannel' in globalThis ? new BroadcastChannel(DATABASE_NAME) : null;
+  if (otherTabs)
+    otherTabs.onmessage = (event) => {
+      if (event.data === 'out') {
+        clearMemory();
+        state.onsignin('signin');
+      }
+    };
+  // Signing out: removes the scripts from this device.
   async function wipe() {
-    forget(); others?.postMessage('out');
-    if (idb) await Promise.race([new Promise(r => { const t = idb.transaction('kv', 'readwrite'); t.objectStore('kv').clear(); t.objectStore('kv').put(dev, 'dev'); t.oncomplete = t.onerror = t.onabort = r; }), new Promise(r => setTimeout(r, 2000))]).catch(() => {});
-    try { for (const k of Object.keys(localStorage)) if (k.startsWith(DRAFT)) localStorage.removeItem(k); } catch {}
+    clearMemory();
+    otherTabs?.postMessage('out');
+    if (database)
+      await Promise.race([
+        new Promise((resolve) => {
+          const transaction = database.transaction('kv', 'readwrite');
+          transaction.objectStore('kv').clear();
+          transaction.objectStore('kv').put(deviceId, 'dev');
+          transaction.oncomplete = transaction.onerror = transaction.onabort = resolve;
+        }),
+        new Promise((resolve) => setTimeout(resolve, 2000)),
+      ]).catch(() => {});
+    try {
+      for (const key of Object.keys(localStorage))
+        if (key.startsWith(DRAFT_PREFIX)) localStorage.removeItem(key);
+    } catch {}
   }
   // The password itself never leaves the device.
   async function derive(password, salt) {
-    const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(password.normalize('NFKC')), 'PBKDF2', false, ['deriveBits']);
-    const b = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', iterations: 600000, salt: Uint8Array.from(salt.match(/../g), h => parseInt(h, 16)) }, k, 256);
-    return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+    const passwordKey = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(password.normalize('NFKC')),
+      'PBKDF2',
+      false,
+      ['deriveBits'],
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        hash: 'SHA-256',
+        iterations: 600000,
+        salt: Uint8Array.from(salt.match(/../g), (pair) => parseInt(pair, 16)),
+      },
+      passwordKey,
+      256,
+    );
+    return [...new Uint8Array(bits)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
   }
-  return Object.assign(st, {
-    load, sync, api, signIn, wipe, derive,
-    salt: () => [...crypto.getRandomValues(new Uint8Array(16))].map(x => x.toString(16).padStart(2, '0')).join(''),
-    waiting: key => key ? out.has(key) : out.size,
-    collection: kind => ({
-      onSnapshot(f) { subs[kind].push(f); emit(kind); },
-      doc: id => ({ set: (d, restore) => change(kind, id, 'set', d, restore), update: d => change(kind, id, 'update', d), delete: () => change(kind, id, 'delete') }),
+  return Object.assign(state, {
+    load,
+    sync,
+    api,
+    signIn,
+    wipe,
+    derive,
+    salt: () =>
+      [...crypto.getRandomValues(new Uint8Array(16))]
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join(''),
+    waiting: (key) => (key ? outbox.has(key) : outbox.size),
+    collection: (kind) => ({
+      onSnapshot(listener) {
+        subscribers[kind].push(listener);
+        notifySubscribers(kind);
+      },
+      doc: (id) => ({
+        set: (data, restore) => change(kind, id, 'set', data, restore),
+        update: (data) => change(kind, id, 'update', data),
+        delete: () => change(kind, id, 'delete'),
+      }),
     }),
   });
 })();
